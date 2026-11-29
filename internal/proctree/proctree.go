@@ -1,4 +1,5 @@
-// Package proctree reads process metadata from procfs.
+// Package proctree reads process metadata from procfs and assembles a
+// parent/child tree that can be filtered by name and depth.
 package proctree
 
 import (
@@ -20,6 +21,15 @@ type Proc struct {
 	Name  string
 	State string
 }
+
+// Node is one process plus the children kept after filtering.
+type Node struct {
+	Proc     Proc
+	Children []*Node
+}
+
+// ErrNotFound reports a root pid that is absent from the snapshot.
+var ErrNotFound = errors.New("process not found")
 
 // ParseStatus scans a status file and returns the fields used for rendering.
 func ParseStatus(r io.Reader) (Proc, error) {
@@ -87,4 +97,86 @@ func loadProc(root string, pid int) (Proc, error) {
 	}
 	defer file.Close()
 	return ParseStatus(file)
+}
+
+// BuildTree groups procs by parent and returns the subtree rooted at rootPID.
+func BuildTree(procs []Proc, rootPID int) (*Node, error) {
+	byPID := make(map[int]Proc, len(procs))
+	children := make(map[int][]Proc, len(procs))
+	for _, proc := range procs {
+		byPID[proc.PID] = proc
+		children[proc.PPID] = append(children[proc.PPID], proc)
+	}
+	root, ok := byPID[rootPID]
+	if !ok {
+		return nil, fmt.Errorf("pid %d: %w", rootPID, ErrNotFound)
+	}
+	return buildNode(root, children, make(map[int]bool)), nil
+}
+
+func buildNode(proc Proc, children map[int][]Proc, seen map[int]bool) *Node {
+	node := &Node{Proc: proc}
+	if seen[proc.PID] {
+		return node
+	}
+	seen[proc.PID] = true
+	for _, child := range children[proc.PID] {
+		node.Children = append(node.Children, buildNode(child, children, seen))
+	}
+	return node
+}
+
+// Filter keeps nodes whose name contains match (case-insensitive) and prunes
+// branches deeper than depth. A negative depth keeps the whole subtree, and a
+// node without a match of its own survives when a descendant matched.
+func Filter(node *Node, match string, depth int) *Node {
+	if node == nil {
+		return nil
+	}
+	needle := strings.ToLower(match)
+	var kids []*Node
+	if depth != 0 {
+		next := depth
+		if depth > 0 {
+			next = depth - 1
+		}
+		for _, child := range node.Children {
+			if kept := Filter(child, match, next); kept != nil {
+				kids = append(kids, kept)
+			}
+		}
+	}
+	matched := needle == "" || strings.Contains(strings.ToLower(node.Proc.Name), needle)
+	if !matched && len(kids) == 0 {
+		return nil
+	}
+	return &Node{Proc: node.Proc, Children: kids}
+}
+
+// Render writes an ASCII tree, one process per line.
+func Render(w io.Writer, node *Node) error {
+	if node == nil {
+		return nil
+	}
+	writer := bufio.NewWriter(w)
+	renderNode(writer, node, "", true, true)
+	return writer.Flush()
+}
+
+func renderNode(w *bufio.Writer, node *Node, prefix string, last, root bool) {
+	if root {
+		fmt.Fprintf(w, "%d %s (%s)\n", node.Proc.PID, node.Proc.Name, node.Proc.State)
+	} else {
+		branch := "|-- "
+		childPrefix := prefix + "|   "
+		if last {
+			branch = "`-- "
+			childPrefix = prefix + "    "
+		}
+		fmt.Fprintf(w, "%s%s%d %s (%s)\n", prefix, branch, node.Proc.PID, node.Proc.Name, node.Proc.State)
+		prefix = childPrefix
+	}
+	for i, child := range node.Children {
+		renderNode(w, child, prefix, i == len(node.Children)-1, false)
+	}
 }
